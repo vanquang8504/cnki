@@ -11,7 +11,7 @@ Hướng dẫn dùng API chi tiết: [docs/HUONG_DAN_SU_DUNG.docx](docs/HUONG_DA
 - Python 3.11+ (khuyến nghị)
 - Cookie đăng nhập CNKI Oversea (DevTools → Application / Network)
 
-## Cài đặt & chạy
+## Cài đặt & chạy trong cmd / powershell
 
 ```powershell
 cd D:\myProject\crawl-v2\crawl-cnki
@@ -24,7 +24,7 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
-Mở:
+Mở trên trình duyệt:
 
 - Health: http://127.0.0.1:8000/health
 - Swagger UI: http://127.0.0.1:8000/docs

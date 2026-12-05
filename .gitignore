@@ -1,0 +1,55 @@
+# Virtual env
+.venv/
+venv/
+env/
+
+# Node (chỉ dùng tạm khi build doc)
+node_modules/
+package-lock.json
+package.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+pip-wheel-metadata/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Project outputs & scratch
+download/
+_tmp_*
+_sample_*.json
+_js_*
+*.log
+.temp/
+tmp/
+
+# Local agent / Cursor noise (optional keep if shared)
+# .cursor/

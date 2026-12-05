@@ -1,0 +1,6 @@
+beautifulsoup4==4.15.0
+fastapi==0.165.0
+lxml==6.2.1
+pydantic==2.14.4
+requests==2.34.2
+uvicorn==0.55.0

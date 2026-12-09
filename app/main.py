@@ -1,9 +1,37 @@
+import logging
+import sys
+
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app.api.routes.crawl import router as crawl_router
 from app.api.routes.export import router as export_router
 from app.cookie_json import escape_ecp_login_stuts_in_json_body
+
+
+def _setup_app_logging() -> None:
+    """
+    In log INFO của ``app.*`` (Export miss → detail, ShowExport chunk, …).
+
+    Uvicorn chỉ cấu hình logger riêng của nó; không có đoạn này thì logger
+    ``app.services.*`` mặc định chỉ in WARNING trở lên.
+    """
+    app_logger = logging.getLogger("app")
+    if app_logger.handlers:  # --reload import lại module → tránh in 2 lần
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s",
+            datefmt="%H:%M:%S",
+        )
+    )
+    app_logger.addHandler(handler)
+    app_logger.setLevel(logging.INFO)
+    app_logger.propagate = False
+
+
+_setup_app_logging()
 
 _COOKIE_BODY_PATHS = frozenset({"/api/crawl", "/api/export"})
 
@@ -76,6 +104,8 @@ app = FastAPI(
 app.include_router(crawl_router, include_in_schema=False)
 app.include_router(export_router)
 app.add_middleware(FixCookieJsonMiddleware)
+
+
 
 
 @app.get("/health")

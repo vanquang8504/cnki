@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -13,6 +14,7 @@ from app.schemas.search import ArticleItem, KeywordStats
 logger = logging.getLogger(__name__)
 
 DEFAULT_OUTPUT_ROOT = Path("download")
+MASTER_SUMMARY_NAME = "Tong_ket_tong_hop.txt"
 INVALID_PATH_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WHITESPACE_RE = re.compile(r"\s+")
 MAX_TITLE_LEN = 120
@@ -160,6 +162,79 @@ def write_summary_txt(
     ]
     path.write_text("\n".join(lines), encoding="utf-8")
     logger.info("Wrote summary %s", path)
+    return path
+
+
+def write_master_summary_txt(
+    results: list[KeywordStats],
+    *,
+    output_root: Path | str = DEFAULT_OUTPUT_ROOT,
+    source: str = "export",
+) -> Path:
+    """
+    Ghi ``download/Tong_ket_tong_hop.txt`` — tổng hợp mọi keyword:
+    folder / từ khóa / lấy được bao nhiêu trên tổng lưới CNKI.
+    """
+    root = Path(output_root)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / MASTER_SUMMARY_NAME
+
+    sum_total = sum(r.total for r in results)
+    sum_grid = sum(r.max_stt for r in results)
+    sum_saved = sum(r.saved for r in results)
+
+    lines: list[str] = [
+        "TỔNG KẾT TỔNG HỢP CNKI",
+        "=" * 60,
+        f"Nguồn: {source}",
+        f"Thời điểm: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Số từ khóa: {len(results)}",
+        f"Tổng lưới CNKI (cộng các keyword): {sum_total}",
+        f"Tổng đã lấy trên lưới (STT max, cộng): {sum_grid}",
+        f"Tổng file đã ghi: {sum_saved}",
+        "",
+        "Chi tiết theo từ khóa",
+        "-" * 60,
+    ]
+
+    for i, r in enumerate(results, start=1):
+        grid_got = r.max_stt
+        grid_total = r.total
+        if grid_total > 0:
+            ratio = f"{grid_got}/{grid_total}"
+            note = (
+                " (CNKI còn bài nhưng lưới không đi thêm được)"
+                if grid_got < grid_total
+                else ""
+            )
+        else:
+            ratio = f"{grid_got}/0"
+            note = ""
+        folder = r.output_dir or str(
+            (root / sanitize_path_part(r.filename, fallback="group")
+             / sanitize_path_part(r.keyword, fallback="keyword")).resolve()
+        )
+        year_line = (
+            f"from_year={r.from_year}"
+            if r.from_year is not None
+            else "from_year=(không lọc)"
+        )
+        lines.extend(
+            [
+                f"{i}. [{r.filename}] / {r.keyword}",
+                f"   Trường: {r.field or '(mặc định)'} | {year_line}",
+                f"   Lấy trên lưới: {ratio}{note}",
+                f"   File đã ghi: {r.saved}",
+                f"   Bỏ trước mốc lọc: {len(r.skipped_before_from)}",
+                f"   Miss: {len(r.miss)}",
+                f"   Lý do dừng: {r.stopped_reason or '(không)'}",
+                f"   Thư mục: {folder}",
+                "",
+            ]
+        )
+
+    path.write_text("\n".join(lines), encoding="utf-8")
+    logger.info("Wrote master summary %s", path)
     return path
 
 
@@ -535,26 +610,30 @@ def save_one_article_txt(
     safe_title = sanitize_path_part(title, fallback=EMPTY_TITLE)
     target = folder / f"[{index}] {safe_title}.txt"
 
-    if article.txt_path:
-        try:
-            if (
-                Path(article.txt_path).resolve() == target.resolve()
-                and target.is_file()
-            ):
-                _index_put_aliases(index_map, article, target)
-                _save_index_file(folder, index_map)
-                return article.model_copy(update={"txt_path": str(target.resolve())})
-        except OSError:
-            pass
+    # [CACHE TẮT] Bỏ comment 2 khối dưới để tái sử dụng file txt đã có (không ghi đè)
+    # if article.txt_path:
+    #     try:
+    #         if (
+    #             Path(article.txt_path).resolve() == target.resolve()
+    #             and target.is_file()
+    #         ):
+    #             _index_put_aliases(index_map, article, target)
+    #             _save_index_file(folder, index_map)
+    #             return article.model_copy(update={"txt_path": str(target.resolve())})
+    #     except OSError:
+    #         pass
+    #
+    # # Đã có đúng file [STT] → tái sử dụng, không tạo _2
+    # if target.is_file():
+    #     resolved = str(target.resolve())
+    #     _index_put_aliases(index_map, article, resolved)
+    #     _save_index_file(folder, index_map)
+    #     return article.model_copy(update={"txt_path": resolved})
+    #
+    # path = unique_txt_path(folder, title, index=index)
 
-    # Đã có đúng file [STT] → tái sử dụng, không tạo _2
-    if target.is_file():
-        resolved = str(target.resolve())
-        _index_put_aliases(index_map, article, resolved)
-        _save_index_file(folder, index_map)
-        return article.model_copy(update={"txt_path": resolved})
-
-    path = unique_txt_path(folder, title, index=index)
+    # [CACHE TẮT] Luôn ghi đè đúng slot [STT] bằng dữ liệu mới
+    path = target
     path.write_text(article_txt_content(article, stt=index), encoding="utf-8")
     resolved = str(path.resolve())
     logger.info("Saved txt %s", path)

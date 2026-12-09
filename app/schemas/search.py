@@ -112,6 +112,8 @@ class CrawlRequest(BaseModel):
 
 class ArticleItem(BaseModel):
     url: str = ""
+    # href gốc trên grid (thường kcms2?v=token) — fallback khi URL ổn định lỗi
+    grid_url: str = ""
     title: str = ""
     author: str = ""
     affiliation: str = ""

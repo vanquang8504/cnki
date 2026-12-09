@@ -23,7 +23,6 @@ from app.services.cnki_crawl import (
     _fetch_article_detail,
     _fetch_page_with_retries,
     _make_session,
-    _sleep_detail_delay,
     _sleep_grid_delay,
 )
 from app.services.cnki_parse import (
@@ -37,6 +36,7 @@ from app.services.txt_export import (
     build_keyword_stats,
     keyword_output_dir,
     save_one_article_txt,
+    write_master_summary_txt,
     write_summary_txt,
 )
 
@@ -46,12 +46,36 @@ SHOW_EXPORT_URL = "https://oversea.cnki.net/dm8/api/ShowExport"
 EXPORT_PAGE_SIZE_DEFAULT = 50
 EXPORT_DELAY_MIN = 0.8
 EXPORT_DELAY_MAX = 1.6
+# Số PageIndex tối đa cho 1 chunk ShowExport (thường 1–2 trang là đủ)
+EXPORT_MAX_PAGES_PER_CHUNK = 5
 # ShowExport trả shell rỗng (~hidMode) khi hết trang / lỗi
 REF_MARKERS = ("{Reference Type}", "{参考类型}")
 
 
 def _sleep_export_delay() -> None:
     time.sleep(random.uniform(EXPORT_DELAY_MIN, EXPORT_DELAY_MAX))
+
+
+# Export miss → detail. CNKI rate-limit detail ~5 request / 60s (cửa sổ trượt):
+# vượt quá → HTTP 200 nhưng trang 「未找到相关数据」 (status not_found).
+# Nghỉ giữa 2 dòng miss (sau khi xong 1 dòng, trước dòng kế)
+EXPORT_MISS_ROW_DELAY_MIN = 12.0
+EXPORT_MISS_ROW_DELAY_MAX = 15.0
+# Nghỉ giữa các lần thử cùng 1 dòng (URL ổn định → href gốc → href gốc)
+EXPORT_MISS_RETRY_DELAY_MIN = 28.0
+EXPORT_MISS_RETRY_DELAY_MAX = 32.0
+# Số lần gọi href gốc trên grid (kcms2?v=…) khi URL ổn định lỗi
+EXPORT_MISS_RAW_TRIES = 2
+
+
+def _sleep_export_miss_row_delay() -> None:
+    time.sleep(random.uniform(EXPORT_MISS_ROW_DELAY_MIN, EXPORT_MISS_ROW_DELAY_MAX))
+
+
+def _sleep_export_miss_retry_delay() -> None:
+    time.sleep(
+        random.uniform(EXPORT_MISS_RETRY_DELAY_MIN, EXPORT_MISS_RETRY_DELAY_MAX)
+    )
 
 
 def _field_map_from_noteexpress_block(text: str) -> dict[str, str]:
@@ -422,6 +446,20 @@ def match_export_content(
                         hit = _take(j)
                         break
         matched.append(hit)
+
+    # Grid có thể liệt kê cùng 1 bài ở 2 STT (cùng dbcode:filename) nhưng
+    # ShowExport chỉ trả 1 bản → dòng sau dùng lại nội dung dòng đã khớp,
+    # không phải gọi detail.
+    by_row_key: dict[str, ArticleItem] = {}
+    for row, hit in zip(rows, matched):
+        key = _article_key(row)
+        if hit is not None and key and key not in by_row_key:
+            by_row_key[key] = hit
+    for i, (row, hit) in enumerate(zip(rows, matched)):
+        if hit is None:
+            twin = by_row_key.get(_article_key(row))
+            if twin is not None:
+                matched[i] = twin
     return matched
 
 
@@ -554,7 +592,11 @@ def export_all_pages(
             articles.extend(batch)
             chunk_got += len(batch)
             pages += 1
-            if len(batch) < chunk_size:
+            # Không dừng khi len(batch) < chunk_size: CNKI có thể trả 46/47 bài
+            # ở PageIndex=1 rồi đẩy bài cuối sang PageIndex=2 (đo chunk 50 id
+            # của 本土化: trang 1 = 46, trang 2 = 1 bài STT 1, trang 3 rỗng).
+            # → gọi tiếp đến khi trang rỗng; chặn trên để không lặp vô hạn.
+            if chunk_got >= len(chunk) or page_index >= EXPORT_MAX_PAGES_PER_CHUNK:
                 break
             page_index += 1
             _sleep_export_delay()
@@ -582,53 +624,21 @@ def export_all_pages(
     return articles, pages, stopped
 
 
-def export_keyword(
+def _enrich_match_rows(
     session: requests.Session,
     payload: ExportRequest,
-    *,
-    filename: str,
-    keyword: str,
-    field: str,
-    from_year: int | None = None,
-) -> KeywordStats:
-    field_norm = normalize_search_field(field)
-    # 1) Grid — giữ đủ row / trùng id (STT = thứ tự list)
-    rows, grid_total, grid_stop = collect_grid_rows(
-        session,
-        url=payload.url,
-        keyword=keyword,
-        language=payload.language,
-        page_num=payload.pageNum,
-        page_size=payload.pageSize,
-        max_pages=payload.max_pages,
-        field=field,
-    )
+    rows: list[ArticleItem],
+) -> tuple[list[ArticleItem | None], list[ArticleItem], str | None]:
+    """
+    ShowExport + khớp + detail fallback cho **một batch** (thường = 1 trang grid).
+
+    Returns: (matched, exported, export_stop)
+    """
     unique_ids = _unique_export_ids(rows)
-    logger.info(
-        "Export grid done keyword=%s rows=%s unique_ids=%s total=%s stop=%s",
-        keyword,
-        len(rows),
-        len(unique_ids),
-        grid_total,
-        grid_stop,
-    )
-
-    if not rows:
-        return KeywordStats(
-            filename=filename,
-            keyword=keyword,
-            field=field_norm,
-            total=grid_total,
-            saved=0,
-            stopped_reason=grid_stop or "empty_grid",
-        )
-
-    # 2) ShowExport — fetch theo id unique (nội dung); ghi file theo STT grid
     exported: list[ArticleItem] = []
-    export_pages = 0
     export_stop: str | None = None
     if unique_ids:
-        exported, export_pages, export_stop = export_all_pages(
+        exported, _pages, export_stop = export_all_pages(
             session,
             export_url=payload.export_url or SHOW_EXPORT_URL,
             file_names=unique_ids,
@@ -639,28 +649,53 @@ def export_keyword(
     else:
         export_stop = "no_export_ids"
 
-    # 3) Khớp nội dung ↔ từng dòng grid (không zip theo thứ tự sort của CNKI)
     matched = match_export_content(rows, exported)
 
-    # 3b) Vẫn miss (trùng title+năm) → GET trang detail từ URL lưới
-    lang = payload.language or "EN"
     for i, (row, content) in enumerate(zip(rows, matched)):
         if content is not None:
             continue
-        detail_url = (row.url or "").strip()
-        if not detail_url:
+        # 1) URL ổn định (pubdetail sách OB… / detail.aspx dbcode+filename) — 1 lần
+        # 2) Lỗi → href gốc trên grid (kcms2?v=…) — tối đa EXPORT_MISS_RAW_TRIES lần
+        # Giữa mọi lần gọi nghỉ EXPORT_MISS_RETRY_DELAY_MIN..MAX giây
+        raw = (row.grid_url or "").strip()
+        main = (row.url or "").strip()
+        stable = main if main and main != raw else ""
+        candidates: list[str] = []
+        if stable:
+            candidates.append(stable)
+        if raw:
+            candidates.extend([raw] * EXPORT_MISS_RAW_TRIES)
+        if not candidates:
             continue
-        logger.info(
-            "Export miss → detail STT=%s title=%s",
-            row.grid_stt,
-            (row.title or "")[:40],
-        )
-        try:
-            detail = _fetch_article_detail(
-                session, detail_url, language=payload.language
+
+        detail: dict = {"ok": False}
+        detail_url = candidates[0]
+        for attempt, url in enumerate(candidates, start=1):
+            if attempt > 1:
+                _sleep_export_miss_retry_delay()
+            detail_url = url
+            logger.info(
+                "Export miss → detail STT=%s try=%s/%s url=%s title=%s",
+                row.grid_stt,
+                attempt,
+                len(candidates),
+                url,
+                (row.title or "")[:40],
             )
-        except Exception:  # noqa: BLE001
-            detail = {"ok": False}
+            try:
+                detail = _fetch_article_detail(
+                    session, url, language=payload.language
+                )
+            except Exception:  # noqa: BLE001
+                detail = {"ok": False}
+            if detail.get("ok"):
+                break
+            logger.warning(
+                "Export miss detail fail STT=%s url=%s status=%s",
+                row.grid_stt,
+                url,
+                detail.get("status"),
+            )
         if detail.get("ok"):
             matched[i] = ArticleItem(
                 url=detail.get("final_url") or detail_url,
@@ -677,27 +712,35 @@ def export_keyword(
                 export_id=row.export_id,
                 detail_ok=True,
             )
-        _sleep_detail_delay()
+        _sleep_export_miss_row_delay()
 
+    return matched, exported, export_stop
+
+
+def _save_matched_rows(
+    rows: list[ArticleItem],
+    matched: list[ArticleItem | None],
+    *,
+    filename: str,
+    keyword: str,
+    language: str,
+    from_year: int | None,
+) -> tuple[list[ArticleItem], list[int], list[int], int]:
+    """
+    Ghi txt cho batch đã khớp.
+
+    Returns: (saved, miss_stt, skipped_old, max_stt)
+    """
+    lang = language or "EN"
     miss_stt = [
         (rows[i].grid_stt or (i + 1))
         for i, m in enumerate(matched)
         if m is None
     ]
-    if miss_stt:
-        logger.warning(
-            "Export match miss keyword=%s miss=%s/%s exported=%s stt=%s",
-            keyword,
-            len(miss_stt),
-            len(rows),
-            len(exported),
-            miss_stt[:20],
-        )
-
-    # 4) Ghi txt đúng STT lưới; bỏ bài < from_year (nếu có)
     saved: list[ArticleItem] = []
     skipped_old: list[int] = []
     max_stt = 0
+
     for i, row in enumerate(rows):
         stt = row.grid_stt or (i + 1)
         max_stt = max(max_stt, stt)
@@ -772,28 +815,173 @@ def export_keyword(
             )
         )
 
-    saved_count = sum(1 for a in saved if a.txt_path)
-    output_dir = ""
+    return saved, miss_stt, skipped_old, max_stt
+
+
+def export_keyword(
+    session: requests.Session,
+    payload: ExportRequest,
+    *,
+    filename: str,
+    keyword: str,
+    field: str,
+    from_year: int | None = None,
+) -> KeywordStats:
+    """
+    Mỗi trang grid → ShowExport + detail miss → ghi txt ngay → trang kế.
+
+    Không đợi lấy hết lưới rồi mới export.
+    """
+    field_norm = normalize_search_field(field)
+    page_size = payload.pageSize
+    max_pages = payload.max_pages
+    turnpage = ""
+    current = payload.pageNum
+    pages_fetched = 0
+    grid_total = 0
+    grid_stop: str | None = None
+    export_stop: str | None = None
+
+    all_saved: list[ArticleItem] = []
+    all_miss: list[int] = []
+    all_skipped: list[int] = []
+    max_stt = 0
+    rows_seen = 0
+
+    while True:
+        if max_pages is not None and pages_fetched >= max_pages:
+            grid_stop = "max_pages"
+            break
+
+        page = _fetch_page_with_retries(
+            session,
+            payload.url,
+            keyword,
+            language=payload.language,
+            page_num=current,
+            page_size=page_size,
+            turnpage=turnpage,
+            field=field,
+        )
+
+        if page.get("empty_body"):
+            grid_stop = (
+                "rate_limit"
+                if pages_fetched > 0
+                else "empty_response: cookie/language"
+            )
+            break
+        if page.get("blocked") and not page.get("articles"):
+            grid_stop = "captcha_or_blocked"
+            break
+
+        if page.get("total"):
+            grid_total = page["total"]
+
+        batch: list[ArticleItem] = list(page.get("articles") or [])
+        base_stt = (current - 1) * page_size
+        for i, art in enumerate(batch):
+            if not art.grid_stt:
+                batch[i] = art.model_copy(
+                    update={"grid_stt": base_stt + i + 1}
+                )
+
+        pages_fetched += 1
+        if not batch:
+            grid_stop = "empty_page"
+            break
+
+        rows_seen += len(batch)
+        logger.info(
+            "Export page=%s keyword=%s rows=%s total=%s — export+save now",
+            current,
+            keyword,
+            len(batch),
+            grid_total,
+        )
+
+        matched, exported, page_export_stop = _enrich_match_rows(
+            session, payload, batch
+        )
+        if page_export_stop and export_stop is None:
+            export_stop = page_export_stop
+        elif page_export_stop and page_export_stop not in (
+            "completed",
+            "no_export_ids",
+        ):
+            export_stop = page_export_stop
+
+        if any(m is None for m in matched):
+            logger.warning(
+                "Export page miss keyword=%s page=%s miss=%s/%s exported=%s",
+                keyword,
+                current,
+                sum(1 for m in matched if m is None),
+                len(batch),
+                len(exported),
+            )
+
+        saved, miss_stt, skipped, page_max = _save_matched_rows(
+            batch,
+            matched,
+            filename=filename,
+            keyword=keyword,
+            language=payload.language,
+            from_year=from_year,
+        )
+        all_saved.extend(saved)
+        all_miss.extend(miss_stt)
+        all_skipped.extend(skipped)
+        max_stt = max(max_stt, page_max)
+
+        next_turnpage = page.get("turnpage") or ""
+        if not next_turnpage:
+            grid_stop = "completed" if rows_seen else "no_turnpage"
+            break
+        if grid_total and rows_seen >= grid_total:
+            grid_stop = "completed"
+            break
+
+        turnpage = next_turnpage
+        current += 1
+        _sleep_grid_delay()
+
+    if grid_stop is None:
+        grid_stop = "completed"
+
+    if not rows_seen:
+        return KeywordStats(
+            filename=filename,
+            keyword=keyword,
+            field=field_norm,
+            total=grid_total,
+            saved=0,
+            stopped_reason=grid_stop or "empty_grid",
+        )
+
+    saved_count = sum(1 for a in all_saved if a.txt_path)
     folder = keyword_output_dir(filename, keyword)
-    if saved_count or skipped_old:
+    output_dir = ""
+    if saved_count or all_skipped:
         output_dir = str(folder.resolve())
 
     reason = export_stop or grid_stop
     if grid_stop and grid_stop not in ("completed",) and (
-        export_stop in (None, "completed")
+        export_stop in (None, "completed", "no_export_ids")
+        or (export_stop or "").startswith("completed")
     ):
         reason = f"{export_stop or 'completed'}+grid_{grid_stop}"
 
     stats = build_keyword_stats(
-        saved,
+        all_saved,
         filename=filename,
         keyword=keyword,
         field=field_norm,
-        total=grid_total or len(rows),
+        total=grid_total or rows_seen,
         output_dir=output_dir,
         stopped_reason=reason,
-        miss_stt=miss_stt,
-        skipped_before_from=skipped_old,
+        miss_stt=all_miss,
+        skipped_before_from=all_skipped,
         from_year=from_year,
         max_stt=max_stt,
     )
@@ -829,6 +1017,9 @@ def export_all(payload: ExportRequest) -> ExportResponse:
     empty = [r for r in results if r.saved == 0]
     if empty:
         message += f" ({len(empty)} keyword empty)"
+
+    if results:
+        write_master_summary_txt(results, source="export")
 
     return ExportResponse(
         success=success,

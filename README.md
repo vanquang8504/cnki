@@ -51,13 +51,15 @@ docs/             # Hướng dẫn sử dụng
 Mỗi lần export ghi vào:
 
 ```
+download/Tong_ket_tong_hop.txt
 download/<filename>/<keyword>/[STT] <Title>.txt
 download/<filename>/<keyword>/[STT_max] Tong_ket.txt
 ```
 
 - `STT` = số thứ tự trên lưới CNKI (không đánh lại 1,2,3…)
 - `search[].from_year` (vd `1998`) → chỉ ghi bài ≥ 01/01 năm đó; `null` = không lọc
-- File tổng kết tiếng Việt: thống kê saved / miss / thiếu abstract…
+- File tổng kết từng keyword: thống kê saved / miss / thiếu abstract…
+- `download/Tong_ket_tong_hop.txt`: tổng hợp mọi từ khóa — lấy trên lưới `STT_max/total` + file đã ghi
 
 ## Lưu ý
 

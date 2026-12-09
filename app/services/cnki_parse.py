@@ -308,6 +308,7 @@ def parse_articles(html: str) -> list[ArticleItem]:
         articles.append(
             ArticleItem(
                 url=url,
+                grid_url=raw_url,
                 title=title,
                 author=author,
                 dbcode=dbcode,

@@ -31,6 +31,7 @@ from app.services.txt_export import (
     lookup_saved_article,
     save_articles_txt,
     save_one_article_txt,
+    write_master_summary_txt,
     write_summary_txt,
 )
 
@@ -53,8 +54,8 @@ DETAIL_SECOND_PASS_RETRIES = 4
 # Grid: empty_body / request lỗi → retry cùng page (tránh dừng sớm thiếu bài)
 GRID_MAX_RETRIES = 6
 GRID_RETRY_BACKOFF = 4.0
-GRID_PAGE_DELAY_MIN = 0.8
-GRID_PAGE_DELAY_MAX = 1.6
+GRID_PAGE_DELAY_MIN = 8.0
+GRID_PAGE_DELAY_MAX = 12.0
 # Giữa chừng bị stub rỗng (html_len nhỏ) = rate-limit, không phải hết cookie
 GRID_RATE_LIMIT_COOLDOWN = 45.0
 GRID_RATE_LIMIT_ROUNDS = 3
@@ -643,55 +644,57 @@ def enrich_articles_with_detail(
         nonlocal consecutive_fails
         # Không có link chi tiết → ghi txt cơ bản, bỏ qua HTTP
         if not (item.url or "").strip():
-            cached_nolink = lookup_saved_article(memory, item) or lookup_saved_article(
-                disk, item
-            )
-            if cached_nolink is not None:
-                return _persist(
-                    item.model_copy(
-                        update={
-                            "detail_ok": True,
-                            "title": cached_nolink.title or item.title,
-                            "author": cached_nolink.author or item.author,
-                            "abstract": cached_nolink.abstract or NO_LINK_ABSTRACT,
-                            "txt_path": cached_nolink.txt_path,
-                        }
-                    ),
-                    seq=seq,
-                ), None
+            # [CACHE TẮT] Bỏ comment khối dưới để dùng lại cache cho bài không link
+            # cached_nolink = lookup_saved_article(memory, item) or lookup_saved_article(
+            #     disk, item
+            # )
+            # if cached_nolink is not None:
+            #     return _persist(
+            #         item.model_copy(
+            #             update={
+            #                 "detail_ok": True,
+            #                 "title": cached_nolink.title or item.title,
+            #                 "author": cached_nolink.author or item.author,
+            #                 "abstract": cached_nolink.abstract or NO_LINK_ABSTRACT,
+            #                 "txt_path": cached_nolink.txt_path,
+            #             }
+            #         ),
+            #         seq=seq,
+            #     ), None
             consecutive_fails = 0
             return _save_no_link(item, seq=seq), None
 
-        cached = lookup_saved_article(memory, item) or lookup_saved_article(disk, item)
-        if cached is not None:
-            hit_keys = article_all_dedupe_keys(item)
-            in_memory = any(k in memory for k in hit_keys)
-            logger.info(
-                "Detail skip duplicate keys=%s src=%s",
-                hit_keys[:2],
-                "memory" if in_memory else "disk",
-            )
-            reused = item.model_copy(
-                update={
-                    "detail_ok": True,
-                    "url": cached.url or item.url,
-                    "title": cached.title or item.title,
-                    "author": cached.author or item.author,
-                    "affiliation": cached.affiliation,
-                    "keywords": cached.keywords,
-                    "abstract": cached.abstract,
-                    "dbcode": cached.dbcode or item.dbcode,
-                    "cnki_filename": cached.cnki_filename or item.cnki_filename,
-                    "resource_type": item.resource_type
-                    or getattr(cached, "resource_type", "")
-                    or "",
-                    "translated": cached.translated,
-                    "txt_path": cached.txt_path if not in_memory else "",
-                }
-            )
-            reused = _persist(reused, seq=seq)
-            consecutive_fails = 0
-            return reused, None
+        # [CACHE TẮT] Bỏ comment khối dưới để skip HTTP khi bài đã có trong memory/disk
+        # cached = lookup_saved_article(memory, item) or lookup_saved_article(disk, item)
+        # if cached is not None:
+        #     hit_keys = article_all_dedupe_keys(item)
+        #     in_memory = any(k in memory for k in hit_keys)
+        #     logger.info(
+        #         "Detail skip duplicate keys=%s src=%s",
+        #         hit_keys[:2],
+        #         "memory" if in_memory else "disk",
+        #     )
+        #     reused = item.model_copy(
+        #         update={
+        #             "detail_ok": True,
+        #             "url": cached.url or item.url,
+        #             "title": cached.title or item.title,
+        #             "author": cached.author or item.author,
+        #             "affiliation": cached.affiliation,
+        #             "keywords": cached.keywords,
+        #             "abstract": cached.abstract,
+        #             "dbcode": cached.dbcode or item.dbcode,
+        #             "cnki_filename": cached.cnki_filename or item.cnki_filename,
+        #             "resource_type": item.resource_type
+        #             or getattr(cached, "resource_type", "")
+        #             or "",
+        #             "translated": cached.translated,
+        #             "txt_path": cached.txt_path if not in_memory else "",
+        #         }
+        #     )
+        #     reused = _persist(reused, seq=seq)
+        #     consecutive_fails = 0
+        #     return reused, None
 
         detail = _fetch_with_retries(item, max_retries=max_retries)
 
@@ -959,7 +962,9 @@ def crawl_keyword(
         )
 
     if fetch_detail and articles:
-        saved_by_key = load_saved_articles(filename, keyword)
+        # [CACHE TẮT] Bỏ comment dòng dưới (và xoá dòng ``= {}``) để đọc cache từ disk
+        # saved_by_key = load_saved_articles(filename, keyword)
+        saved_by_key: dict[str, ArticleItem] = {}
         logger.info(
             "CNKI detail fetch filename=%s keyword=%s count=%s cached_disk=%s",
             filename,
@@ -1046,7 +1051,9 @@ def crawl_all(payload: CrawlRequest) -> CrawlResponse:
     session = _make_session(payload.cookie, payload.language)
     results: list[KeywordStats] = []
     # Cache detail trong cùng request — bài trùng giữa 2 keyword không gọi CNKI lại
-    memory_by_key: dict[str, ArticleItem] = {}
+    # [CACHE TẮT] Bỏ comment dòng dưới (và xoá dòng ``= None``) để share cache giữa các keyword
+    # memory_by_key: dict[str, ArticleItem] = {}
+    memory_by_key: dict[str, ArticleItem] | None = None
 
     for group in payload.search:
         for keyword in group.keyword:
@@ -1095,6 +1102,9 @@ def crawl_all(payload: CrawlRequest) -> CrawlResponse:
     if short:
         bits = ", ".join(f"{r.keyword}:{r.saved}/{r.total}" for r in short)
         message += f" — thiếu: {bits}"
+
+    if results:
+        write_master_summary_txt(results, source="crawl")
 
     return CrawlResponse(
         success=success,
